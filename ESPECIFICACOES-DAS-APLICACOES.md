@@ -2,7 +2,18 @@
 
 Toda Saúde Municipal IA. Especificação funcional do app do paciente, da estação de atendimento e da aplicação de gestão.
 
-Este arquivo detalha o que cada aplicação faz. O enquadramento do produto, as regras RN-01 a RN-06 e os contratos de dados continuam no [documento de projeto](DOCUMENTO-DE-PROJETO.md). Onde os dois divergem, vale este arquivo: ele incorpora o que foi decidido no protótipo do paciente e o que os protocolos da Secretaria Municipal da Saúde de São Paulo autorizam acrescentar.
+Este arquivo detalha o que cada aplicação faz. A stack e o corte entre clientes e API estão na [especificação técnica](ESPECIFICACAO-TECNICA.md). Os cadastros que abrem o produto — usuário, paciente, profissional clínico e administrador — estão na [especificação de cadastros](ESPECIFICACAO-CADASTROS.md). O enquadramento do produto, as regras RN-01 a RN-06 e os contratos de dados continuam no [documento de projeto](DOCUMENTO-DE-PROJETO.md). Onde os dois divergem, vale este arquivo: ele incorpora o que foi decidido no protótipo do paciente e o que os protocolos da Secretaria Municipal da Saúde de São Paulo autorizam acrescentar.
+
+```mermaid
+flowchart TB
+  Pessoa[Pessoa] --> App[App do paciente]
+  Equipe[Equipe da UBS] --> At[Atendimento]
+  Gestor[Gestão e vigilância] --> Ges[Gestão]
+  App --> Base[(Prontuário)]
+  At --> Base
+  Base --> Agg[Agregado sem nome]
+  Agg --> Ges
+```
 
 Fontes clínicas lidas em 2 de dezembro de 2026, todas da atenção básica municipal:
 

@@ -334,6 +334,76 @@ Ainda não está no protótipo e entra no escopo do projeto:
 
 ---
 
-## 11. Fora deste documento
+## 11. Mapa das especificações
+
+Quatro documentos fecham o produto. Este é o de projeto: o que o sistema é e as regras RN-01 a RN-06. Os outros três descem para a aplicação, a construção e o cadastro.
+
+```mermaid
+flowchart LR
+  Projeto[Documento de projeto]
+  Apps[Especificações das aplicações]
+  Tec[Especificação técnica]
+  Cad[Especificação de cadastros]
+  Projeto --> Apps
+  Projeto --> Tec
+  Apps --> Cad
+  Tec --> Cad
+```
+
+| Documento | O que fecha |
+| --- | --- |
+| Este arquivo | Pilares, regras RN-01 a RN-06, sincronização |
+| ESPECIFICACOES-DAS-APLICACOES.md | O que cada tela faz |
+| ESPECIFICACAO-TECNICA.md | Stack, API, rotas e papéis |
+| ESPECIFICACAO-CADASTROS.md | Usuário, paciente, profissional com CBO e administrador |
+
+### 11.1 As três aplicações
+
+A pessoa escreve no próprio cuidado. A equipe escreve a conduta. A gestão lê agregado e publica campanha. O prontuário identificado não sobe para a gestão.
+
+```mermaid
+flowchart TB
+  Pessoa[Pessoa] --> App[App do paciente]
+  Equipe[Equipe da UBS] --> At[Atendimento]
+  Gestor[Gestão e vigilância] --> Ges[Gestão]
+  App --> Base[(Prontuário)]
+  At --> Base
+  Base --> Agg[Agregado sem nome]
+  Agg --> Ges
+```
+
+### 11.2 A construção
+
+Três clientes Next.js. Uma API NestJS. O banco é a fonte. O Redis não guarda prontuário.
+
+```mermaid
+flowchart LR
+  Pac[apps/paciente] --> API[services/api]
+  Atend[apps/atendimento] --> API
+  Gest[apps/gestao] --> API
+  API --> PG[(PostgreSQL)]
+  API --> RD[(Redis)]
+  API --> MI[(MinIO)]
+  API --> KC[Keycloak]
+```
+
+### 11.3 Os cadastros
+
+O paciente nasce por duas portas e cai numa ficha só. Profissional e administrador nascem na gestão. O CBO escolhido define o papel.
+
+```mermaid
+flowchart TD
+  App[App do paciente] -->|autocadastro| Pac[Paciente]
+  UBS[Atendimento] -->|cadastro da equipe| Pac
+  Pac --> ContaC[Usuário cidadão]
+  Adm[Gestão] -->|CBO da tabela| Pro[Profissional clínico]
+  Pro --> ContaP[Usuário profissional]
+  Adm --> Admin[Administrador]
+  Admin --> ContaA[Usuário administrador]
+```
+
+---
+
+## 12. Fora deste documento
 
 Este arquivo descreve o produto a construir a partir do protótipo e do DEF. Não substitui protocolo clínico do Ministério da Saúde, não define stack, não estima prazo e não autoriza uso dos dados simulados (nomes, CNS e indicadores) como cadastro real. Os CNS, os distritos e os percentuais são cenário de validação de arquitetura.
