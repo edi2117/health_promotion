@@ -1,0 +1,7 @@
+node_modules
+.next
+dist
+.env
+.dev-install.lock
+*.log
+.pnpm-store

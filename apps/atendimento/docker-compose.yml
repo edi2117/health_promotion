@@ -1,0 +1,40 @@
+# Atendimento. Sobe sozinho e usa a infra compartilhada.
+# Antes: docker compose -f dev/compartilhado/docker-compose.yml up -d
+# Aqui: docker compose up
+
+name: todasaude-atendimento
+
+services:
+  atendimento:
+    build:
+      context: ../../dev
+      dockerfile: node.Dockerfile
+    image: todasaude-node:dev
+    container_name: todasaude-atendimento
+    init: true
+    user: "1000:1000"
+    working_dir: /repo
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        flock /repo/.dev-install.lock pnpm install
+        exec pnpm --filter @todasaude/atendimento dev
+    environment:
+      HOME: /home/node
+      WATCHPACK_POLLING: "true"
+      NEXT_PUBLIC_API_URL: http://localhost:4010
+    volumes:
+      - ../../:/repo
+    ports:
+      - "3012:3012"
+    networks:
+      todasaude:
+        aliases:
+          - atendimento
+
+networks:
+  todasaude:
+    external: true
+    name: todasaude

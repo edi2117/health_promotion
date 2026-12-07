@@ -1,0 +1,50 @@
+# API. Único processo que grava. Usa o banco, o Redis, o Kafka e o MinIO compartilhados.
+# Antes: docker compose -f dev/compartilhado/docker-compose.yml up -d
+# Aqui: docker compose up
+
+name: todasaude-api
+
+services:
+  api:
+    build:
+      context: ../../dev
+      dockerfile: node.Dockerfile
+    image: todasaude-node:dev
+    container_name: todasaude-api
+    init: true
+    user: "1000:1000"
+    working_dir: /repo
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        flock /repo/.dev-install.lock pnpm install
+        exec pnpm --filter @todasaude/api dev
+    environment:
+      HOME: /home/node
+      PORT: "4010"
+      POSTGRES_HOST: postgres
+      REDIS_HOST: redis
+      KAFKA_HOST: kafka
+      KAFKA_BROKERS: kafka:29092
+      DATABASE_URL: postgresql://todasaude:todasaude@postgres:5432/todasaude
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: todasaude
+      S3_SECRET_KEY: todasaude-minio
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_REALM: todasaude
+    volumes:
+      - ../../:/repo
+    ports:
+      - "4010:4010"
+    networks:
+      todasaude:
+        aliases:
+          - api
+
+networks:
+  todasaude:
+    external: true
+    name: todasaude
