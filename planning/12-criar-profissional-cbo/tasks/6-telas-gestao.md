@@ -1,4 +1,4 @@
-❌ Status: Not Started
+✅ Status: Complete
 
 # Task 6: Telas da gestão
 
@@ -29,9 +29,9 @@ Out: `apps/atendimento`, and any change to the API routes.
 
 ## Completion Checklist
 
-- [ ] Everything in scope implemented per the spec
-- [ ] Verification commands green
-- [ ] Code compiles; no unused imports/variables
+- [x] Everything in scope implemented per the spec
+- [x] Verification commands green
+- [x] Code compiles; no unused imports/variables
 
 ## Workflow
 
