@@ -4,10 +4,17 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { corpoProfissional, servicosCompartilhados } from "../../../packages/contracts/src/index.ts";
-import { ErroHttp } from "../src/auth/erro.ts";
-import { pedidoDeCriacao } from "../src/auth/keycloak.ts";
-import type { IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "../src/auth/portas.ts";
+import { ErroHttp, RejeicaoUsername } from "../src/auth/erro.ts";
+import { aplicarAtualizacaoLogin, pedidoDeCriacao, pedidoDeSenha, rejeitaSoUsername } from "../src/auth/keycloak.ts";
+import type { AtualizacaoLogin, IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "../src/auth/portas.ts";
+import { lerEu } from "../src/eu.ts";
 import { carregarCorpoProfissional, criarProfissional } from "../src/profissionais/criar.ts";
+import {
+  atualizarProfissional,
+  emitirSenhaTemporaria,
+  listarProfissionais,
+  obterProfissional,
+} from "../src/profissionais/profissionais.service.ts";
 import { derivarCbo } from "../src/profissionais/cbo.ts";
 import { tratarCatalogo } from "../src/profissionais/catalogo.ts";
 import { criarPool } from "../src/db/pool.ts";
@@ -447,6 +454,393 @@ async function enviar(
     body: JSON.stringify(corpo),
   });
   return { status: resposta.status, corpo: (await resposta.json()) as unknown };
+}
+
+test("abre, edita, troca a senha e conclui o primeiro acesso", async () => {
+  const pool = criarPool(urlDoTeste());
+  const esquema = await carregarCorpoProfissional(
+    fileURLToPath(new URL("../src/profissionais/", import.meta.url)),
+  );
+  const tokens = new Map<string, IdentidadeToken>();
+  const atualizacoes: AtualizacaoLogin[] = [];
+  const senhas: { id: string; senha: string }[] = [];
+  const acoes = new Map<string, string[]>();
+  let sequencia = 0;
+  let falharAtualizacao = false;
+  const portas: PortasKeycloak = {
+    async verificarToken(token) {
+      return tokens.get(token) ?? null;
+    },
+    async lerUsuario() {
+      throw new Error("admin indisponível");
+    },
+    async criarUsuario(login) {
+      sequencia += 1;
+      const id = `teste-ficha-${sequencia}`;
+      acoes.set(id, ["UPDATE_PASSWORD"]);
+      return { id };
+    },
+    async apagarUsuario() {},
+    async atualizarLogin(pedido) {
+      if (falharAtualizacao) throw new Error("keycloak fora");
+      atualizacoes.push(pedido);
+    },
+    async definirSenhaTemporaria(id, senha) {
+      senhas.push({ id, senha });
+      acoes.set(id, ["UPDATE_PASSWORD"]);
+    },
+    async lerAcoesRequeridas(id) {
+      return acoes.get(id) ?? [];
+    },
+  };
+  tokens.set("gestao", {
+    sub: "teste-ficha-gestor",
+    email: "gestor.ficha@todasaude.local",
+    name: "Gestor",
+    realmRoles: ["gestao"],
+  });
+  tokens.set("medicina", {
+    sub: "teste-ficha-medicina",
+    email: "medicina.ficha@todasaude.local",
+    name: "Médica",
+    realmRoles: ["medicina"],
+  });
+  await migrar(pool);
+  await limparFichas(pool);
+  const deps = { pool, portas };
+  const base = await escutarFicha(deps, esquema);
+  const ana = {
+    nome: "Ana Souza",
+    email: "Ana.Ficha@ficha.exemplo.com",
+    cbo: "225130",
+    numeroConselho: "55101",
+    ufConselho: "RS",
+    unidade: "UBS Centro",
+    equipe: "Equipe 1",
+    microarea: "01",
+  };
+  try {
+    const criada = await enviar(base, "/profissionais", "gestao", ana);
+    assert.equal(criada.status, 201);
+    const corpo = criada.corpo as { id: string; senhaTemporaria: string; email: string };
+    const aberta = await pedirJson(base, "GET", `/profissionais/${corpo.id}`, "gestao");
+    assert.equal(aberta.status, 200);
+    const ficha = aberta.corpo as Record<string, unknown>;
+    assert.equal(ficha.email, "ana.ficha@ficha.exemplo.com");
+    assert.equal(ficha.papel, "medicina");
+    assert.equal(ficha.conselho, "CRM");
+    assert.equal(ficha.situacao, "convite_pendente");
+    assert.equal("senhaTemporaria" in ficha, false);
+
+    const bruno = await enviar(base, "/profissionais", "gestao", {
+      ...ana,
+      nome: "Bruno Dias",
+      email: "bruno.ficha@ficha.exemplo.com",
+      numeroConselho: "55102",
+    });
+    assert.equal(bruno.status, 201);
+
+    const lista = await pedirJson(base, "GET", "/profissionais", "gestao");
+    const nossas = (lista.corpo as { nome: string; email: string; senhaTemporaria?: string }[]).filter((item) =>
+      item.email.endsWith("@ficha.exemplo.com"),
+    );
+    assert.deepEqual(
+      nossas.map((item) => item.nome),
+      ["Ana Souza", "Bruno Dias"],
+    );
+    assert.equal(nossas.some((item) => "senhaTemporaria" in item), false);
+
+    const editada = await pedirJson(base, "PATCH", `/profissionais/${corpo.id}`, "gestao", {
+      ...ana,
+      nome: "Ana Lima",
+    });
+    assert.equal(editada.status, 200);
+    assert.equal((editada.corpo as { nome: string; situacao: string }).nome, "Ana Lima");
+    assert.equal((editada.corpo as { situacao: string }).situacao, "convite_pendente");
+    assert.equal("senhaTemporaria" in (editada.corpo as object), false);
+    const auditoriaNome = await pool.query(
+      `select campo, valor_anterior, valor_novo, autor_id
+       from auditoria where ficha_id = $1 and campo = 'nome'`,
+      [corpo.id],
+    );
+    assert.equal(auditoriaNome.rowCount, 1);
+    assert.equal(auditoriaNome.rows[0].valor_anterior, "Ana Souza");
+    assert.equal(auditoriaNome.rows[0].valor_novo, "Ana Lima");
+    const gestor = await pool.query("select id from usuario where keycloak_id = 'teste-ficha-gestor'");
+    assert.equal(auditoriaNome.rows[0].autor_id, gestor.rows[0].id);
+    assert.equal(atualizacoes.at(-1)?.username, "ana.ficha@ficha.exemplo.com");
+    assert.equal(atualizacoes.at(-1)?.papelAnterior, "medicina");
+    assert.equal(atualizacoes.at(-1)?.papelNovo, "medicina");
+
+    for (const pedido of [
+      ["GET", `/profissionais/${corpo.id}`],
+      ["PATCH", `/profissionais/${corpo.id}`],
+      ["POST", `/profissionais/${corpo.id}/senha-temporaria`],
+    ] as const) {
+      const negado = await pedirJson(base, pedido[0], pedido[1], "medicina", pedido[0] === "PATCH" ? ana : undefined);
+      assert.equal(negado.status, 403, pedido.join(" "));
+      assert.deepEqual(negado.corpo, { mensagem: "Sem permissão para cadastrar profissional." });
+    }
+
+    const senha = await pedirJson(base, "POST", `/profissionais/${corpo.id}/senha-temporaria`, "gestao");
+    assert.equal(senha.status, 200);
+    const nova = (senha.corpo as { senhaTemporaria: string }).senhaTemporaria;
+    assert.notEqual(nova, corpo.senhaTemporaria);
+    assert.equal(pedidoDeSenha(nova).temporary, true);
+    const trilhaSenha = await pool.query(
+      `select valor_anterior, valor_novo from auditoria
+       where ficha_id = $1 and campo = 'senha_temporaria'`,
+      [corpo.id],
+    );
+    assert.equal(trilhaSenha.rowCount, 1);
+    assert.equal(trilhaSenha.rows[0].valor_anterior, null);
+    assert.equal(trilhaSenha.rows[0].valor_novo, null);
+
+    const login = await pool.query<{ keycloak_id: string; id: string }>(
+      `select u.keycloak_id, u.id from usuario u
+       join profissional p on p.usuario_id = u.id where p.id = $1`,
+      [corpo.id],
+    );
+    tokens.set("ana", {
+      sub: login.rows[0].keycloak_id,
+      email: "ana.ficha@ficha.exemplo.com",
+      name: "Ana Lima",
+      realmRoles: ["medicina"],
+    });
+    const pendente = await pedirJson(base, "GET", "/eu", "ana");
+    assert.equal(pendente.status, 200);
+    assert.deepEqual(pendente.corpo, {
+      tipo: "profissional",
+      email: "ana.ficha@ficha.exemplo.com",
+      situacao: "convite_pendente",
+      papel: "medicina",
+    });
+
+    acoes.set(login.rows[0].keycloak_id, []);
+    const ativa = await pedirJson(base, "GET", "/eu", "ana");
+    assert.equal(ativa.status, 200);
+    assert.equal((ativa.corpo as { situacao: string }).situacao, "ativo");
+    const trilhaSituacao = await pool.query(
+      `select autor_id, valor_anterior, valor_novo from auditoria
+       where ficha_id = $1 and campo = 'situacao'`,
+      [corpo.id],
+    );
+    assert.equal(trilhaSituacao.rowCount, 1);
+    assert.equal(trilhaSituacao.rows[0].valor_anterior, "convite_pendente");
+    assert.equal(trilhaSituacao.rows[0].valor_novo, "ativo");
+    assert.equal(trilhaSituacao.rows[0].autor_id, login.rows[0].id);
+
+    const repetida = await pedirJson(base, "POST", `/profissionais/${corpo.id}/senha-temporaria`, "gestao");
+    assert.equal(repetida.status, 409);
+    assert.deepEqual(repetida.corpo, { mensagem: "A senha já foi definida." });
+
+    const emailRepetido = await pedirJson(base, "PATCH", `/profissionais/${corpo.id}`, "gestao", {
+      ...ana,
+      nome: "Ana Lima",
+      email: "BRUNO.FICHA@ficha.exemplo.com",
+    });
+    assert.equal(emailRepetido.status, 409);
+    assert.deepEqual(emailRepetido.corpo, { mensagem: "E-mail já cadastrado como profissional." });
+    const conselhoRepetido = await pedirJson(base, "PATCH", `/profissionais/${corpo.id}`, "gestao", {
+      ...ana,
+      nome: "Ana Lima",
+      numeroConselho: "55102",
+    });
+    assert.equal(conselhoRepetido.status, 409);
+    assert.deepEqual(conselhoRepetido.corpo, { mensagem: "Número de conselho já cadastrado." });
+
+    const promovida = await pedirJson(base, "PATCH", `/profissionais/${(bruno.corpo as { id: string }).id}`, "gestao", {
+      ...ana,
+      nome: "Bruno Dias",
+      email: "bruno.ficha@ficha.exemplo.com",
+      cbo: "223505",
+      numeroConselho: "55102",
+    });
+    assert.equal(promovida.status, 200);
+    assert.equal((promovida.corpo as { papel: string; conselho: string }).papel, "enfermagem");
+    assert.equal((promovida.corpo as { conselho: string }).conselho, "COREN");
+    assert.equal(atualizacoes.at(-1)?.papelAnterior, "medicina");
+    assert.equal(atualizacoes.at(-1)?.papelNovo, "enfermagem");
+
+    falharAtualizacao = true;
+    const antes = await pool.query("select nome from usuario where id = $1", [login.rows[0].id]);
+    const queda = await pedirJson(base, "PATCH", `/profissionais/${corpo.id}`, "gestao", {
+      ...ana,
+      nome: "Ana Que Nao Grava",
+    });
+    assert.equal(queda.status, 502);
+    assert.deepEqual(queda.corpo, { mensagem: "Não foi possível atualizar o login." });
+    const depois = await pool.query("select nome from usuario where id = $1", [login.rows[0].id]);
+    assert.equal(depois.rows[0].nome, antes.rows[0].nome);
+
+    const ausente = await pedirJson(base, "GET", "/profissionais/00000000-0000-0000-0000-000000000000", "gestao");
+    assert.equal(ausente.status, 404);
+    assert.deepEqual(ausente.corpo, { mensagem: "Profissional não encontrado." });
+  } finally {
+    await limparFichas(pool);
+    await fechar(base.servidor);
+    await pool.end();
+  }
+});
+
+test("mantém o username que o Keycloak já tinha quando a troca é recusada", async () => {
+  assert.equal(rejeitaSoUsername(400, '{"field":"username","errorMessage":"error-user-attribute-read-only"}'), true);
+  assert.equal(rejeitaSoUsername(409, "User exists with same email"), false);
+
+  const gravacoes: Record<string, unknown>[] = [];
+  let papeis: string[] = [];
+  let primeira = true;
+  await aplicarAtualizacaoLogin(
+    {
+      async lerUsuario() {
+        return {
+          username: "ana@exemplo.com",
+          representacao: { username: "ana@exemplo.com", email: "ana@exemplo.com", firstName: "Ana" },
+        };
+      },
+      async gravarUsuario(_id, representacao) {
+        if (primeira && representacao.username !== "ana@exemplo.com") {
+          primeira = false;
+          throw new RejeicaoUsername();
+        }
+        gravacoes.push(representacao);
+      },
+      async trocarPapel(_id, anterior, novo) {
+        papeis = [anterior, novo];
+      },
+    },
+    {
+      id: "kc-1",
+      email: "ana.nova@exemplo.com",
+      username: "ana.nova@exemplo.com",
+      papelAnterior: "medicina",
+      papelNovo: "enfermagem",
+    },
+  );
+  assert.equal(gravacoes.length, 1);
+  assert.equal(gravacoes[0]?.username, "ana@exemplo.com");
+  assert.equal(gravacoes[0]?.email, "ana.nova@exemplo.com");
+  assert.equal(gravacoes[0]?.firstName, "Ana");
+  assert.deepEqual(papeis, ["medicina", "enfermagem"]);
+
+  const restauradas: Record<string, unknown>[] = [];
+  await assert.rejects(
+    () =>
+      aplicarAtualizacaoLogin(
+        {
+          async lerUsuario() {
+            return {
+              username: "a@x.com",
+              representacao: { username: "a@x.com", email: "a@x.com", firstName: "A" },
+            };
+          },
+          async gravarUsuario(_id, representacao) {
+            restauradas.push({ ...representacao });
+          },
+          async trocarPapel() {
+            throw new Error("papel");
+          },
+        },
+        {
+          id: "kc-2",
+          email: "b@x.com",
+          username: "b@x.com",
+          papelAnterior: "medicina",
+          papelNovo: "enfermagem",
+        },
+      ),
+    (erro: unknown) => erro instanceof ErroHttp && erro.status === 502,
+  );
+  assert.equal(restauradas.at(-1)?.email, "a@x.com");
+  assert.equal(restauradas.at(-1)?.username, "a@x.com");
+});
+
+function escutarFicha(
+  deps: { pool: ReturnType<typeof criarPool>; portas: PortasKeycloak },
+  esquema: Awaited<ReturnType<typeof carregarCorpoProfissional>>,
+) {
+  const servidor: Server = createServer(async (req, res) => {
+    const caminho = (req.url ?? "/").split("?")[0] ?? "/";
+    const autorizacao = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    try {
+      const pedacos: Buffer[] = [];
+      for await (const pedaco of req) pedacos.push(Buffer.from(pedaco));
+      const texto = Buffer.concat(pedacos).toString("utf8");
+      const corpo = texto ? (JSON.parse(texto) as unknown) : {};
+      let status = 200;
+      let resposta: unknown;
+      if (req.method === "POST" && caminho === "/profissionais") {
+        status = 201;
+        resposta = await criarProfissional({ autorizacao, corpo }, deps, esquema);
+      } else if (req.method === "GET" && caminho === "/profissionais") {
+        resposta = await listarProfissionais(autorizacao, deps);
+      } else if (req.method === "GET" && caminho === "/eu") {
+        resposta = await lerEu(autorizacao, deps);
+      } else if (req.method === "POST" && /^\/profissionais\/[^/]+\/senha-temporaria$/.test(caminho)) {
+        resposta = await emitirSenhaTemporaria({ autorizacao, id: caminho.split("/")[2] ?? "" }, deps);
+      } else if (req.method === "GET" && /^\/profissionais\/[^/]+$/.test(caminho)) {
+        resposta = await obterProfissional(autorizacao, caminho.split("/")[2] ?? "", deps);
+      } else if (req.method === "PATCH" && /^\/profissionais\/[^/]+$/.test(caminho)) {
+        resposta = await atualizarProfissional(
+          { autorizacao, id: caminho.split("/")[2] ?? "", corpo },
+          deps,
+          esquema,
+        );
+      } else {
+        status = 404;
+        resposta = { mensagem: "Profissional não encontrado." };
+      }
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(resposta));
+    } catch (erro) {
+      const status = erro instanceof ErroHttp ? erro.status : 500;
+      const mensagem = erro instanceof Error ? erro.message : "erro";
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ mensagem }));
+    }
+  });
+  return new Promise<{ url: string; servidor: Server }>((resolve) => {
+    servidor.listen(0, "127.0.0.1", () => {
+      const endereco = servidor.address();
+      if (!endereco || typeof endereco === "string") throw new Error("sem porta");
+      resolve({ url: `http://127.0.0.1:${endereco.port}`, servidor });
+    });
+  });
+}
+
+async function pedirJson(
+  base: { url: string },
+  metodo: string,
+  caminho: string,
+  token?: string,
+  corpo?: unknown,
+) {
+  const resposta = await fetch(`${base.url}${caminho}`, {
+    method: metodo,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(corpo !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: corpo !== undefined ? JSON.stringify(corpo) : undefined,
+  });
+  const texto = await resposta.text();
+  return { status: resposta.status, corpo: texto ? (JSON.parse(texto) as unknown) : null };
+}
+
+async function limparFichas(pool: ReturnType<typeof criarPool>) {
+  await pool.query(
+    `delete from auditoria
+     where ficha_id in (
+       select p.id from profissional p
+       join usuario u on u.id = p.usuario_id
+       where u.keycloak_id like 'teste-ficha-%'
+     ) or autor_id in (select id from usuario where keycloak_id like 'teste-ficha-%')`,
+  );
+  await pool.query(
+    `delete from profissional
+     where usuario_id in (select id from usuario where keycloak_id like 'teste-ficha-%')`,
+  );
+  await pool.query("delete from usuario where keycloak_id like 'teste-ficha-%'");
 }
 
 function escutarCatalogo(deps: { pool: ReturnType<typeof criarPool>; portas: PortasKeycloak }) {

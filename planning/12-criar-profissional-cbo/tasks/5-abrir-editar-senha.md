@@ -1,4 +1,4 @@
-❌ Status: Not Started
+✅ Status: Complete
 
 # Task 5: Abrir, editar, senha e primeiro acesso
 
@@ -27,9 +27,9 @@ Out: screens, PKCE, and `packages/api-client`. Inactivate stays on card #14.
 
 ## Completion Checklist
 
-- [ ] Everything in scope implemented per the spec
-- [ ] Verification command green
-- [ ] Code compiles; no unused imports/variables
+- [x] Everything in scope implemented per the spec
+- [x] Verification command green
+- [x] Code compiles; no unused imports/variables
 
 ## Workflow
 

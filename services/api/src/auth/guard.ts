@@ -42,6 +42,55 @@ export async function exigirGestao(
   return { usuarioId };
 }
 
+export async function abrirSessao(
+  autorizacao: string | undefined,
+  deps: Dependencias,
+): Promise<{
+  usuarioId: string;
+  keycloakId: string;
+  tipo: string;
+  email: string;
+  situacao: string;
+  papeis: string[];
+}> {
+  const token = tokenDoBearer(autorizacao);
+  if (!token) {
+    throw new ErroHttp(401, "Sessão inválida.");
+  }
+  const identidade = await deps.portas.verificarToken(token);
+  if (!identidade?.sub) {
+    throw new ErroHttp(401, "Sessão inválida.");
+  }
+  const resolvida = await resolverIdentidade(identidade, deps.portas);
+  if (!resolvida.email) {
+    throw new ErroHttp(401, "Sessão inválida.");
+  }
+  if (resolvida.papeis.includes("gestao")) {
+    if (!resolvida.nome) {
+      throw new ErroHttp(401, "Sessão inválida.");
+    }
+    await garantirAdministrador(deps.pool, identidade.sub, resolvida.email, resolvida.nome);
+  }
+  const linha = await deps.pool.query<{
+    id: string;
+    tipo: string;
+    email: string;
+    situacao: string;
+  }>("select id, tipo, email, situacao from usuario where keycloak_id = $1", [identidade.sub]);
+  const row = linha.rows[0];
+  if (!row) {
+    throw new ErroHttp(401, "Sessão inválida.");
+  }
+  return {
+    usuarioId: row.id,
+    keycloakId: identidade.sub,
+    tipo: row.tipo,
+    email: row.email,
+    situacao: row.situacao,
+    papeis: resolvida.papeis,
+  };
+}
+
 function tokenDoBearer(autorizacao: string | undefined): string | null {
   if (!autorizacao) return null;
   const partes = autorizacao.split(" ");

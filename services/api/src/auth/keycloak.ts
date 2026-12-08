@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
-import { ErroHttp } from "./erro.ts";
-import type { IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "./portas";
+import { ErroHttp, RejeicaoUsername } from "./erro.ts";
+import type { AtualizacaoLogin, IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "./portas";
 
 export function portasDoAmbiente(
   env: NodeJS.ProcessEnv = process.env,
@@ -36,7 +36,68 @@ export function portasDoAmbiente(
     apagarUsuario(id) {
       return apagarUsuarioAdmin(url, realm, id, env);
     },
+    atualizarLogin(pedido) {
+      return atualizarLoginAdmin(url, realm, pedido, env);
+    },
+    definirSenhaTemporaria(id, senha) {
+      return definirSenhaAdmin(url, realm, id, senha, env);
+    },
+    lerAcoesRequeridas(id) {
+      return lerAcoesAdmin(url, realm, id, env);
+    },
   };
+}
+
+export function pedidoDeSenha(senha: string) {
+  return { type: "password", value: senha, temporary: true as const };
+}
+
+export function rejeitaSoUsername(status: number, corpo: string): boolean {
+  if (status !== 400 && status !== 409) return false;
+  const texto = corpo.toLowerCase();
+  const username = texto.includes("username") || texto.includes("user name");
+  return username && !texto.includes("email");
+}
+
+export type UsuarioGravado = {
+  username?: string;
+  representacao: Record<string, unknown>;
+};
+
+export type IoLogin = {
+  lerUsuario(id: string): Promise<UsuarioGravado>;
+  gravarUsuario(id: string, representacao: Record<string, unknown>): Promise<void>;
+  trocarPapel(id: string, anterior: string, novo: string): Promise<void>;
+};
+
+export async function aplicarAtualizacaoLogin(io: IoLogin, pedido: AtualizacaoLogin): Promise<void> {
+  const atual = await io.lerUsuario(pedido.id);
+  try {
+    await io.gravarUsuario(pedido.id, {
+      ...atual.representacao,
+      email: pedido.email,
+      username: pedido.username,
+    });
+  } catch (erro) {
+    if (!(erro instanceof RejeicaoUsername)) throw erro;
+    await io.gravarUsuario(pedido.id, {
+      ...atual.representacao,
+      email: pedido.email,
+      username: atual.username ?? pedido.username,
+    });
+  }
+  if (pedido.papelAnterior === pedido.papelNovo) return;
+  try {
+    await io.trocarPapel(pedido.id, pedido.papelAnterior, pedido.papelNovo);
+  } catch (erro) {
+    try {
+      await io.gravarUsuario(pedido.id, atual.representacao);
+    } catch {
+      // a restauração falhou; a resposta continua sendo o 502
+    }
+    if (erro instanceof ErroHttp) throw erro;
+    throw new ErroHttp(502, "Não foi possível atualizar o login.");
+  }
 }
 
 export function pedidoDeCriacao(login: NovoLogin) {
@@ -163,6 +224,123 @@ async function apagarUsuarioAdmin(
   }
 }
 
+async function atualizarLoginAdmin(
+  url: string,
+  realm: string,
+  pedido: AtualizacaoLogin,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const acesso = await tokenDeAdmin(url, env);
+  await aplicarAtualizacaoLogin(
+    {
+      async lerUsuario(id) {
+        const usuario = (await pedirJson(
+          `${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}`,
+          acesso,
+          "Não foi possível atualizar o login.",
+        )) as Record<string, unknown>;
+        return { username: texto(usuario.username), representacao: usuario };
+      },
+      async gravarUsuario(id, representacao) {
+        const resposta = await fetch(`${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${acesso}`, "content-type": "application/json" },
+          body: JSON.stringify(representacao),
+        });
+        if (resposta.ok) return;
+        const corpo = await resposta.text();
+        if (rejeitaSoUsername(resposta.status, corpo)) throw new RejeicaoUsername();
+        throw new ErroHttp(502, "Não foi possível atualizar o login.");
+      },
+      async trocarPapel(id, anterior, novo) {
+        const antigo = await papelRealm(url, realm, acesso, anterior);
+        const proximo = await papelRealm(url, realm, acesso, novo);
+        await mapearPapel(url, realm, acesso, id, "DELETE", antigo);
+        try {
+          await mapearPapel(url, realm, acesso, id, "POST", proximo);
+        } catch (erro) {
+          try {
+            await mapearPapel(url, realm, acesso, id, "POST", antigo);
+          } catch {
+            // o papel antigo não voltou; o usuário ainda é restaurado pelo chamador
+          }
+          throw erro;
+        }
+      },
+    },
+    pedido,
+  );
+}
+
+async function definirSenhaAdmin(
+  url: string,
+  realm: string,
+  id: string,
+  senha: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const acesso = await tokenDeAdmin(url, env);
+  const resposta = await fetch(
+    `${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}/reset-password`,
+    {
+      method: "PUT",
+      headers: { authorization: `Bearer ${acesso}`, "content-type": "application/json" },
+      body: JSON.stringify(pedidoDeSenha(senha)),
+    },
+  );
+  if (!resposta.ok) {
+    throw new ErroHttp(502, "Não foi possível atualizar o login.");
+  }
+}
+
+async function lerAcoesAdmin(
+  url: string,
+  realm: string,
+  id: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const acesso = await tokenDeAdmin(url, env);
+  const usuario = (await pedirJson(
+    `${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}`,
+    acesso,
+  )) as { requiredActions?: unknown };
+  if (!Array.isArray(usuario.requiredActions)) return [];
+  return usuario.requiredActions.filter((acao): acao is string => typeof acao === "string");
+}
+
+async function papelRealm(url: string, realm: string, acesso: string, nome: string) {
+  const papel = (await pedirJson(
+    `${url}/admin/realms/${realm}/roles/${encodeURIComponent(nome)}`,
+    acesso,
+    "Não foi possível atualizar o login.",
+  )) as { id?: unknown; name?: unknown };
+  if (typeof papel.id !== "string") {
+    throw new ErroHttp(502, "Não foi possível atualizar o login.");
+  }
+  return { id: papel.id, name: typeof papel.name === "string" ? papel.name : nome };
+}
+
+async function mapearPapel(
+  url: string,
+  realm: string,
+  acesso: string,
+  id: string,
+  method: "POST" | "DELETE",
+  papel: { id: string; name: string },
+) {
+  const resposta = await fetch(
+    `${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}/role-mappings/realm`,
+    {
+      method,
+      headers: { authorization: `Bearer ${acesso}`, "content-type": "application/json" },
+      body: JSON.stringify([papel]),
+    },
+  );
+  if (!resposta.ok) {
+    throw new ErroHttp(502, "Não foi possível atualizar o login.");
+  }
+}
+
 async function tokenDeAdmin(url: string, env: NodeJS.ProcessEnv): Promise<string> {
   const corpo = new URLSearchParams({
     grant_type: "password",
@@ -185,10 +363,14 @@ async function tokenDeAdmin(url: string, env: NodeJS.ProcessEnv): Promise<string
   return json.access_token;
 }
 
-async function pedirJson(url: string, acesso: string): Promise<unknown> {
+async function pedirJson(
+  url: string,
+  acesso: string,
+  mensagem = "Não foi possível confirmar o login.",
+): Promise<unknown> {
   const resposta = await fetch(url, { headers: { authorization: `Bearer ${acesso}` } });
   if (!resposta.ok) {
-    throw new ErroHttp(502, "Não foi possível confirmar o login.");
+    throw new ErroHttp(502, mensagem);
   }
   return (await resposta.json()) as Record<string, unknown> & { name?: string }[];
 }
