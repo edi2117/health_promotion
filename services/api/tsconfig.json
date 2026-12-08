@@ -12,5 +12,6 @@
     "sourceMap": true,
     "incremental": true,
     "declaration": false
-  }
+  },
+  "exclude": ["test", "dist", "node_modules"]
 }

@@ -1,8 +1,19 @@
 import "reflect-metadata";
 import { NestFactory } from "@nestjs/core";
 import { AppModule } from "./app.module";
+import { criarPool } from "./db/pool";
+import { migrar } from "./db/migrate";
 
 async function bootstrap() {
+  const pool = criarPool();
+  try {
+    await migrar(pool);
+  } catch (erro) {
+    await pool.end();
+    throw erro;
+  }
+  await pool.end();
+
   const app = await NestFactory.create(AppModule);
   app.enableCors({
     origin: [

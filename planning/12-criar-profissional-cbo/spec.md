@@ -31,6 +31,10 @@
 - `dev/keycloak/realm/todasaude-realm.json:19-31` tem um usuário, `gestao`, com e-mail `gestao@todasaude.local` e papel `gestao`. O compose `dev/keycloak/docker-compose.yml` não declara SMTP. O cliente `todasaude-web` já aceita `http://localhost:3012/*` e `http://localhost:3013/*`. O arquivo de realm não declara protocol mapper.
 - `git branch -a` nesta sessão: só `main`.
 
+## Emenda 2026-12-07
+
+O banco `todasaude` já tem `usuario`, `auditoria`, `paciente` e `schema_migracao` (versão `001_cadastro_acesso.sql`, card #24). A migração da #12 não recria `usuario` nem `auditoria`. Ela cria só `cbo` e `profissional`. Acrescenta `usuario.criado_em timestamptz not null default now()` se a coluna não existir. Acrescenta `auditoria.valor_anterior` e `auditoria.valor_novo` (text, nullable) se não existirem. Grava a versão em `schema_migracao(nome)`, não numa tabela `schema_migrations` nova. Nas escritas, `quando` vale no lugar de `em` e `autor_id` no lugar de `ator_usuario_id`. `acao` já é obrigatória na tabela existente: `criar` na criação da ficha e `editar` na alteração de campo, na senha temporária e na passagem para `ativo`. A tabela vazia `schema_migrations` é removida por esta migração. As tasks seguintes usam esses nomes.
+
 ## Technical Overview
 
 A gestão, na rota `/cadastros/profissionais`, é a única tela que grava profissional. A API persiste a ficha e o usuário no PostgreSQL, semeia o CBO a partir do CSV e cria o usuário no Keycloak com senha temporária e ação `UPDATE_PASSWORD`. Papel clínico e conselho são calculados na API. Unidade, equipe e microárea são texto obrigatório, sem tabela de território. Inativar não entra.
@@ -39,22 +43,15 @@ A gestão, na rota `/cadastros/profissionais`, é a única tela que grava profis
 
 ### Dados
 
-Arquivo novo `services/api/db/001_profissional.sql`, aplicado no bootstrap por `services/api/src/db/migrate.ts` antes de `app.listen`. A tabela `schema_migrations(version text primary key)` guarda o nome do arquivo. Rodar duas vezes não reexecuta a versão.
+Arquivo novo `services/api/db/001_profissional.sql`, aplicado no bootstrap por `services/api/src/db/migrate.ts` antes de `app.listen`. A versão entra em `schema_migracao(nome)`, a tabela que a ficha de acesso já usa. Rodar duas vezes não reexecuta a versão. `usuario` e `auditoria` não são recriadas. A migração só acrescenta as colunas que faltam.
 
 ```sql
 create table cbo (
   codigo text primary key,
   descricao text not null
 );
-create table usuario (
-  id uuid primary key,
-  keycloak_id text not null unique,
-  email text not null unique,
-  nome text not null,
-  tipo text not null check (tipo in ('cidadao', 'profissional', 'administrador')),
-  situacao text not null check (situacao in ('convite_pendente', 'ativo', 'bloqueado')),
-  criado_em timestamptz not null default now()
-);
+alter table usuario
+  add column if not exists criado_em timestamptz not null default now();
 create table profissional (
   id uuid primary key,
   usuario_id uuid not null unique references usuario (id),
@@ -68,19 +65,11 @@ create table profissional (
   microarea text not null,
   unique (conselho, uf_conselho, numero_conselho)
 );
-create table auditoria (
-  id uuid primary key,
-  ator_usuario_id uuid not null references usuario (id),
-  em timestamptz not null default now(),
-  ficha text not null,
-  ficha_id uuid not null,
-  campo text not null,
-  valor_anterior text,
-  valor_novo text
-);
+alter table auditoria add column if not exists valor_anterior text;
+alter table auditoria add column if not exists valor_novo text;
 ```
 
-O seed insere as 83 linhas do CSV, na ordem do arquivo, com `codigo` e `descricao` aparados. O caminho é o primeiro que existir entre `<cwd>/cadastros/cbo-cabergs-tiss-2021.csv` e `<cwd>/../../cadastros/cbo-cabergs-tiss-2021.csv`. No compose, `working_dir` é `/repo`, então vale o primeiro. Falha de leitura aborta a transação: `schema_migrations` não ganha a versão e o bootstrap não escuta.
+O seed insere as 83 linhas do CSV, na ordem do arquivo, com `codigo` e `descricao` aparados. O caminho é o primeiro que existir entre `<cwd>/cadastros/cbo-cabergs-tiss-2021.csv` e `<cwd>/../../cadastros/cbo-cabergs-tiss-2021.csv`. No compose, `working_dir` é `/repo`, então vale o primeiro. Falha de leitura aborta a transação: `schema_migracao` não ganha a versão e o bootstrap não escuta. Se existir a tabela vazia `schema_migrations`, esta migração a remove na mesma transação.
 
 Não há coluna de senha. A auditoria pode registrar o campo `senha_temporaria`, sempre com os dois valores nulos. O segredo não entra.
 
@@ -124,7 +113,7 @@ Rotas, todas JSON:
 - `POST /profissionais/:id/senha-temporaria` — papel `gestao`. Só com `situacao = convite_pendente`. Substitui a senha no Keycloak, `temporary = true`, e devolve `{ senhaTemporaria }`. Com `ativo` ou `bloqueado`: 409 `A senha já foi definida.`
 - `GET /eu` — qualquer token válido. Para papel `gestao`, a inserção descrita acima acontece antes da busca. Para os demais, `sub` ausente em `usuario` responde 401 `Sessão inválida.` Se `situacao` é `convite_pendente`, a API consulta `requiredActions` na admin API. Falha dessa consulta: 502 `Não foi possível confirmar o login.` e a situação não muda. Só passa a `ativo` quando `UPDATE_PASSWORD` não está na lista. A auditoria desse campo usa como ator o próprio `usuario` da sessão. Se a ação ainda está lá, a situação permanece `convite_pendente`. Resposta `{ tipo, email, situacao, papel }`. `papel` é o do profissional, ou o de realm no caso do administrador. Os ids de `usuario` e `profissional` são `crypto.randomUUID()`.
 
-Cada criação e cada campo alterado no PATCH grava uma linha em `auditoria` só depois do commit: ator (o `gestao` da sessão), instante, ficha `profissional`, id, nome do campo, valor anterior e valor novo. Criação usa valor anterior nulo. A nova senha temporária grava o campo `senha_temporaria` com os dois valores nulos. O segredo não entra. Corpo de erro de toda resposta 4xx e 5xx: `{ "mensagem": "<frase>" }`. A tela mostra `mensagem`.
+Cada criação e cada campo alterado no PATCH grava uma linha em `auditoria` só depois do commit: `autor_id` (o `gestao` da sessão), `quando`, ficha `profissional`, `ficha_id`, `acao`, `campo`, `valor_anterior` e `valor_novo`. Criação usa `acao` `criar` e valor anterior nulo. Alteração de campo, senha temporária e passagem para `ativo` usam `acao` `editar`. A nova senha temporária grava o campo `senha_temporaria` com os dois valores nulos. O segredo não entra. Na passagem para `ativo`, `autor_id` é o próprio `usuario` da sessão. Corpo de erro de toda resposta 4xx e 5xx: `{ "mensagem": "<frase>" }`. A tela mostra `mensagem`.
 
 O id ausente em PATCH, GET e senha temporária é 404 `Profissional não encontrado.`
 
@@ -155,8 +144,8 @@ Rótulos: Nome, E-mail, CBO, Número do conselho, UF do conselho, Unidade, Equip
 
 ## File Change Summary
 
-- `services/api/db/001_profissional.sql` — tabelas, índice único e seed do CBO
-- `services/api/src/db/migrate.ts` — aplica SQL uma vez
+- `services/api/db/001_profissional.sql` — cria `cbo` e `profissional` e acrescenta colunas
+- `services/api/src/db/migrate.ts` — aplica o SQL uma vez e semeia o CBO
 - `services/api/src/db/pool.ts` — pool `pg`
 - `services/api/src/profissionais/cbo.ts` — derivação
 - `services/api/src/profissionais/profissionais.controller.ts` — rotas da ficha e dos CBOs
@@ -182,11 +171,11 @@ Nada é removido. O realm não é editado.
 
 ## Migrations & compatibilidade
 
-Uma migração aditiva. Não altera tabela existente: a única tabela de aplicação hoje é `spatial_ref_sys`, do PostGIS, e ela não entra no script. Não há dado de profissional para expandir ou contrair. A janela de risco é o bootstrap da API: se o CSV não for lido, o processo não escuta.
+Uma migração aditiva sobre as tabelas da ficha de acesso. Cria `cbo` e `profissional` e acrescenta colunas em `usuario` e `auditoria`. Não recria essas duas tabelas e não mexe em `paciente`. A versão fica em `schema_migracao`. A janela de risco é o bootstrap da API: se o CSV não for lido, o processo não escuta.
 
 ## Rollback
 
-Parar a API e aplicar, nesta ordem: `drop table auditoria; drop table profissional; drop table usuario; drop table cbo; drop table schema_migrations;` Usuários criados no realm `todasaude` pelo admin da API permanecem no Keycloak; apagá-los é passo manual no realm, fora deste script. Não há produção desta ficha em 7 dez 2026. O arquivo de realm não entra no rollback.
+Parar a API. Apagar a linha `001_profissional.sql` de `schema_migracao`. Em seguida: `drop table profissional; drop table cbo;` e remover `usuario.criado_em`, `auditoria.valor_anterior` e `auditoria.valor_novo`. Não apagar `usuario`, `auditoria`, `paciente` nem `schema_migracao`. Usuários criados no realm `todasaude` pelo admin da API permanecem no Keycloak; apagá-los é passo manual no realm, fora deste script. Não há produção desta ficha em 7 dez 2026. O arquivo de realm não entra no rollback.
 
 ## Verificação pós-deploy
 
