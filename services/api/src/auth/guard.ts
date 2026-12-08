@@ -11,7 +11,7 @@ export type Dependencias = {
 export async function exigirGestao(
   autorizacao: string | undefined,
   deps: Dependencias,
-): Promise<void> {
+): Promise<{ usuarioId: string }> {
   const token = tokenDoBearer(autorizacao);
   if (!token) {
     throw new ErroHttp(401, "Sessão inválida.");
@@ -33,7 +33,13 @@ export async function exigirGestao(
     throw new ErroHttp(401, "Sessão inválida.");
   }
 
-  await garantirAdministrador(deps.pool, identidade.sub, resolvida.email, resolvida.nome);
+  const usuarioId = await garantirAdministrador(
+    deps.pool,
+    identidade.sub,
+    resolvida.email,
+    resolvida.nome,
+  );
+  return { usuarioId };
 }
 
 function tokenDoBearer(autorizacao: string | undefined): string | null {
@@ -77,19 +83,30 @@ async function garantirAdministrador(
   sub: string,
   email: string,
   nome: string,
-): Promise<void> {
-  const existente = await pool.query("select id from usuario where keycloak_id = $1", [sub]);
-  if ((existente.rowCount ?? 0) > 0) return;
+): Promise<string> {
+  const existente = await pool.query<{ id: string }>(
+    "select id from usuario where keycloak_id = $1",
+    [sub],
+  );
+  if (existente.rows[0]) return existente.rows[0].id;
 
+  const id = randomUUID();
   try {
     await pool.query(
       `insert into usuario (id, keycloak_id, email, nome, tipo, situacao)
        values ($1, $2, $3, $4, 'administrador', 'ativo')`,
-      [randomUUID(), sub, email, nome],
+      [id, sub, email, nome],
     );
+    return id;
   } catch (erro) {
     if (!ehUnico(erro)) throw erro;
-    if (erro.constraint === "usuario_keycloak_id_key") return;
+    if (erro.constraint === "usuario_keycloak_id_key") {
+      const deNovo = await pool.query<{ id: string }>(
+        "select id from usuario where keycloak_id = $1",
+        [sub],
+      );
+      if (deNovo.rows[0]) return deNovo.rows[0].id;
+    }
     const tipo = await pool.query<{ tipo: string }>(
       "select tipo from usuario where lower(email) = $1",
       [email],

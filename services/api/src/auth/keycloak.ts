@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { ErroHttp } from "./erro.ts";
-import type { IdentidadeToken, PortasKeycloak, UsuarioAdmin } from "./portas";
+import type { IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "./portas";
 
 export function portasDoAmbiente(
   env: NodeJS.ProcessEnv = process.env,
@@ -30,6 +30,24 @@ export function portasDoAmbiente(
     lerUsuario(sub) {
       return lerUsuarioAdmin(url, realm, sub, env);
     },
+    criarUsuario(login) {
+      return criarUsuarioAdmin(url, realm, login, env);
+    },
+    apagarUsuario(id) {
+      return apagarUsuarioAdmin(url, realm, id, env);
+    },
+  };
+}
+
+export function pedidoDeCriacao(login: NovoLogin) {
+  return {
+    username: login.username,
+    email: login.email,
+    enabled: true,
+    emailVerified: true,
+    firstName: login.nome,
+    credentials: [{ type: "password", value: login.senha, temporary: true }],
+    requiredActions: ["UPDATE_PASSWORD"],
   };
 }
 
@@ -84,6 +102,65 @@ async function lerUsuarioAdmin(
       ? papeis.flatMap((papel) => (typeof papel?.name === "string" ? [papel.name] : []))
       : [],
   };
+}
+
+async function criarUsuarioAdmin(
+  url: string,
+  realm: string,
+  login: NovoLogin,
+  env: NodeJS.ProcessEnv,
+): Promise<{ id: string }> {
+  const acesso = await tokenDeAdmin(url, env);
+  const resposta = await fetch(`${url}/admin/realms/${realm}/users`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${acesso}`, "content-type": "application/json" },
+    body: JSON.stringify(pedidoDeCriacao(login)),
+  });
+  if (!resposta.ok) {
+    throw new ErroHttp(502, "Não foi possível criar o login.");
+  }
+  const id = resposta.headers.get("location")?.split("/").pop();
+  if (!id) {
+    throw new ErroHttp(502, "Não foi possível criar o login.");
+  }
+  try {
+    const papel = (await pedirJson(
+      `${url}/admin/realms/${realm}/roles/${encodeURIComponent(login.papel)}`,
+      acesso,
+    )) as { id?: unknown; name?: unknown };
+    const atribuicao = await fetch(
+      `${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}/role-mappings/realm`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${acesso}`, "content-type": "application/json" },
+        body: JSON.stringify([{ id: papel.id, name: papel.name ?? login.papel }]),
+      },
+    );
+    if (!atribuicao.ok) {
+      throw new ErroHttp(502, "Não foi possível criar o login.");
+    }
+  } catch (erro) {
+    await apagarUsuarioAdmin(url, realm, id, env);
+    if (erro instanceof ErroHttp) throw erro;
+    throw new ErroHttp(502, "Não foi possível criar o login.");
+  }
+  return { id };
+}
+
+async function apagarUsuarioAdmin(
+  url: string,
+  realm: string,
+  id: string,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const acesso = await tokenDeAdmin(url, env);
+  const resposta = await fetch(`${url}/admin/realms/${realm}/users/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${acesso}` },
+  });
+  if (!resposta.ok && resposta.status !== 404) {
+    throw new ErroHttp(502, "Não foi possível criar o login.");
+  }
 }
 
 async function tokenDeAdmin(url: string, env: NodeJS.ProcessEnv): Promise<string> {

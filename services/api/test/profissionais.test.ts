@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { corpoProfissional, servicosCompartilhados } from "../../../packages/contracts/src/index.ts";
 import { ErroHttp } from "../src/auth/erro.ts";
-import type { IdentidadeToken, PortasKeycloak, UsuarioAdmin } from "../src/auth/portas.ts";
+import { pedidoDeCriacao } from "../src/auth/keycloak.ts";
+import type { IdentidadeToken, NovoLogin, PortasKeycloak, UsuarioAdmin } from "../src/auth/portas.ts";
+import { carregarCorpoProfissional, criarProfissional } from "../src/profissionais/criar.ts";
 import { derivarCbo } from "../src/profissionais/cbo.ts";
 import { tratarCatalogo } from "../src/profissionais/catalogo.ts";
 import { criarPool } from "../src/db/pool.ts";
@@ -204,6 +207,170 @@ test("guarda o catálogo para gestao e recusa os outros papéis", async () => {
   }
 });
 
+test("cria o profissional com senha temporária e recusa duplicata", async () => {
+  const pool = criarPool(urlDoTeste());
+  const esquema = await carregarCorpoProfissional(
+    fileURLToPath(new URL("../src/profissionais/", import.meta.url)),
+  );
+  const tokens = new Map<string, IdentidadeToken>();
+  const logins: NovoLogin[] = [];
+  const apagados: string[] = [];
+  let falharCriacao = false;
+  const portas: PortasKeycloak = {
+    async verificarToken(token) {
+      return tokens.get(token) ?? null;
+    },
+    async lerUsuario() {
+      throw new Error("admin indisponível");
+    },
+    async criarUsuario(login) {
+      if (falharCriacao) throw new Error("keycloak fora");
+      logins.push(login);
+      return { id: `teste-cria-${logins.length}` };
+    },
+    async apagarUsuario(id) {
+      apagados.push(id);
+    },
+  };
+  tokens.set("gestao", {
+    sub: "teste-cria-gestor",
+    email: "gestor.cria@todasaude.local",
+    name: "Gestor",
+    realmRoles: ["gestao"],
+  });
+  await migrar(pool);
+  await limparCriacoes(pool);
+  const deps = { pool, portas };
+  const base = await escutarCriacao(deps, esquema);
+  const ficha = {
+    nome: "Ana Souza",
+    email: "Ana.Cria@exemplo.com",
+    cbo: "225130",
+    numeroConselho: " 12345",
+    ufConselho: "RS",
+    unidade: "UBS Centro",
+    equipe: "Equipe 1",
+    microarea: "01",
+  };
+  try {
+    const pedido = pedidoDeCriacao({
+      username: "ana.cria@exemplo.com",
+      email: "ana.cria@exemplo.com",
+      nome: "Ana Souza",
+      papel: "medicina",
+      senha: "segredo",
+    });
+    assert.equal(pedido.username, pedido.email);
+    assert.equal(pedido.enabled, true);
+    assert.equal(pedido.emailVerified, true);
+    assert.equal(pedido.credentials[0]?.temporary, true);
+    assert.deepEqual(pedido.requiredActions, ["UPDATE_PASSWORD"]);
+
+    const criado = await enviar(base, "/profissionais", "gestao", { ...ficha, papel: "apoio" });
+    assert.equal(criado.status, 201);
+    const corpo = criado.corpo as {
+      situacao: string;
+      senhaTemporaria: string;
+      email: string;
+      papel: string;
+      conselho: string;
+      id: string;
+    };
+    assert.equal(corpo.situacao, "convite_pendente");
+    assert.equal(corpo.email, "ana.cria@exemplo.com");
+    assert.equal(corpo.papel, "medicina");
+    assert.equal(corpo.conselho, "CRM");
+    assert.equal(corpo.senhaTemporaria.length, 16);
+    assert.match(corpo.senhaTemporaria, /^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789]+$/);
+    assert.equal(logins[0]?.username, "ana.cria@exemplo.com");
+    assert.equal(logins[0]?.senha, corpo.senhaTemporaria);
+    assert.equal(logins[0]?.papel, "medicina");
+
+    const gravado = await pool.query(
+      `select u.email, u.tipo, u.situacao, p.papel, p.conselho, p.numero_conselho
+       from profissional p join usuario u on u.id = p.usuario_id
+       where p.id = $1`,
+      [corpo.id],
+    );
+    assert.equal(gravado.rows[0].email, "ana.cria@exemplo.com");
+    assert.equal(gravado.rows[0].tipo, "profissional");
+    assert.equal(gravado.rows[0].situacao, "convite_pendente");
+    assert.equal(gravado.rows[0].papel, "medicina");
+    assert.equal(gravado.rows[0].conselho, "CRM");
+    assert.equal(gravado.rows[0].numero_conselho, "12345");
+    const auditoria = await pool.query(
+      `select acao, campo, valor_anterior, valor_novo, autor_id
+       from auditoria where ficha = 'profissional' and ficha_id = $1`,
+      [corpo.id],
+    );
+    assert.equal(auditoria.rowCount, 1);
+    assert.equal(auditoria.rows[0].acao, "criar");
+    assert.equal(auditoria.rows[0].valor_anterior, null);
+    assert.equal(auditoria.rows[0].valor_novo, null);
+    const ator = await pool.query("select id from usuario where keycloak_id = 'teste-cria-gestor'");
+    assert.equal(auditoria.rows[0].autor_id, ator.rows[0].id);
+
+    const duplicado = await enviar(base, "/profissionais", "gestao", {
+      ...ficha,
+      email: "ANA.CRIA@exemplo.com",
+      numeroConselho: "999",
+    });
+    assert.equal(duplicado.status, 409);
+    assert.deepEqual(duplicado.corpo, { mensagem: "E-mail já cadastrado como profissional." });
+
+    const conselho = await enviar(base, "/profissionais", "gestao", {
+      ...ficha,
+      email: "outro.cria@exemplo.com",
+      numeroConselho: "12345",
+    });
+    assert.equal(conselho.status, 409);
+    assert.deepEqual(conselho.corpo, { mensagem: "Número de conselho já cadastrado." });
+
+    falharCriacao = true;
+    const antes = logins.length;
+    const falha = await enviar(base, "/profissionais", "gestao", {
+      ...ficha,
+      email: "falha.cria@exemplo.com",
+      numeroConselho: "777",
+    });
+    assert.equal(falha.status, 502);
+    assert.deepEqual(falha.corpo, { mensagem: "Não foi possível criar o login." });
+    assert.equal(logins.length, antes);
+    const semLinha = await pool.query("select id from usuario where lower(email) = 'falha.cria@exemplo.com'");
+    assert.equal(semLinha.rowCount, 0);
+    falharCriacao = false;
+
+    deps.pool = {
+      query: pool.query.bind(pool),
+      connect: async () => {
+        const cliente = await pool.connect();
+        return {
+          query: async (sql: string, params?: unknown[]) => {
+            if (sql.includes("insert into profissional")) throw new Error("falha de banco");
+            return cliente.query(sql, params);
+          },
+          release: () => cliente.release(),
+        };
+      },
+    } as unknown as typeof pool;
+    const queda = await enviar(base, "/profissionais", "gestao", {
+      ...ficha,
+      email: "banco.cria@exemplo.com",
+      numeroConselho: "888",
+    });
+    deps.pool = pool;
+    assert.equal(queda.status, 502);
+    assert.deepEqual(queda.corpo, { mensagem: "Não foi possível criar o login." });
+    assert.deepEqual(apagados, ["teste-cria-2"]);
+    const semBanco = await pool.query("select id from usuario where lower(email) = 'banco.cria@exemplo.com'");
+    assert.equal(semBanco.rowCount, 0);
+  } finally {
+    await limparCriacoes(pool);
+    await fechar(base.servidor);
+    await pool.end();
+  }
+});
+
 test("todo código do CSV deriva um papel", () => {
   const linhas = readFileSync("cadastros/cbo-cabergs-tiss-2021.csv", "utf8")
     .split(/\r?\n/)
@@ -215,6 +382,72 @@ test("todo código do CSV deriva um papel", () => {
     assert.notEqual(derivarCbo(codigo), null, codigo);
   }
 });
+
+async function limparCriacoes(pool: ReturnType<typeof criarPool>) {
+  await pool.query(
+    `delete from auditoria
+     where autor_id in (select id from usuario where keycloak_id like 'teste-cria-%')
+        or ficha_id in (
+          select p.id from profissional p
+          join usuario u on u.id = p.usuario_id
+          where u.keycloak_id like 'teste-cria-%'
+        )`,
+  );
+  await pool.query(
+    `delete from profissional
+     where usuario_id in (select id from usuario where keycloak_id like 'teste-cria-%')`,
+  );
+  await pool.query("delete from usuario where keycloak_id like 'teste-cria-%'");
+}
+
+function escutarCriacao(
+  deps: { pool: ReturnType<typeof criarPool>; portas: PortasKeycloak },
+  esquema: Awaited<ReturnType<typeof carregarCorpoProfissional>>,
+) {
+  const servidor: Server = createServer(async (req, res) => {
+    try {
+      const pedacos: Buffer[] = [];
+      for await (const pedaco of req) pedacos.push(Buffer.from(pedaco));
+      const texto = Buffer.concat(pedacos).toString("utf8");
+      const corpo = await criarProfissional(
+        {
+          autorizacao: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          corpo: texto ? JSON.parse(texto) : {},
+        },
+        deps,
+        esquema,
+      );
+      res.writeHead(201, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(corpo));
+    } catch (erro) {
+      const status = erro instanceof ErroHttp ? erro.status : 500;
+      const mensagem = erro instanceof Error ? erro.message : "erro";
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ mensagem }));
+    }
+  });
+  return new Promise<{ url: string; servidor: Server }>((resolve) => {
+    servidor.listen(0, "127.0.0.1", () => {
+      const endereco = servidor.address();
+      if (!endereco || typeof endereco === "string") throw new Error("sem porta");
+      resolve({ url: `http://127.0.0.1:${endereco.port}`, servidor });
+    });
+  });
+}
+
+async function enviar(
+  base: { url: string },
+  caminho: string,
+  token: string,
+  corpo: unknown,
+) {
+  const resposta = await fetch(`${base.url}${caminho}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(corpo),
+  });
+  return { status: resposta.status, corpo: (await resposta.json()) as unknown };
+}
 
 function escutarCatalogo(deps: { pool: ReturnType<typeof criarPool>; portas: PortasKeycloak }) {
   const servidor: Server = createServer(async (req, res) => {

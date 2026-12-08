@@ -1,4 +1,4 @@
-❌ Status: Not Started
+✅ Status: Complete
 
 # Task 4: Criar profissional
 
@@ -29,9 +29,9 @@ Out: list, get by id, PATCH, `POST /profissionais/:id/senha-temporaria`, `GET /e
 
 ## Completion Checklist
 
-- [ ] Everything in scope implemented per the spec
-- [ ] Verification command green
-- [ ] Code compiles; no unused imports/variables
+- [x] Everything in scope implemented per the spec
+- [x] Verification command green
+- [x] Code compiles; no unused imports/variables
 
 ## Workflow
 
