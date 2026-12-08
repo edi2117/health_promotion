@@ -1,7 +1,19 @@
-import { Module } from "@nestjs/common";
-import { HealthController } from "./health.controller";
+import { type DynamicModule, Module } from "@nestjs/common";
+import type { Pool } from "pg";
+import { POOL, PORTAS, type PortasKeycloak } from "./auth/portas.ts";
+import { HealthController } from "./health.controller.ts";
+import { CbosController } from "./profissionais/cbos.controller.ts";
 
-@Module({
-  controllers: [HealthController],
-})
-export class AppModule {}
+@Module({})
+export class AppModule {
+  static register(opcoes: { pool: Pool; portas: PortasKeycloak }): DynamicModule {
+    return {
+      module: AppModule,
+      controllers: [HealthController, CbosController],
+      providers: [
+        { provide: POOL, useValue: opcoes.pool },
+        { provide: PORTAS, useValue: opcoes.portas },
+      ],
+    };
+  }
+}

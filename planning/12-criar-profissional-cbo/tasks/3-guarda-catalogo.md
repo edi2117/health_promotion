@@ -1,4 +1,4 @@
-❌ Status: Not Started
+✅ Status: Complete
 
 # Task 3: Guarda e catálogo
 
@@ -29,9 +29,9 @@ Out: `POST /profissionais`, edit, temporary password, `GET /eu`, and screens.
 
 ## Completion Checklist
 
-- [ ] Everything in scope implemented per the spec
-- [ ] Verification command green
-- [ ] Code compiles; no unused imports/variables
+- [x] Everything in scope implemented per the spec
+- [x] Verification command green
+- [x] Code compiles; no unused imports/variables
 
 ## Workflow
 

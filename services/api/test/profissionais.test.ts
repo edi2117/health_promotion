@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { corpoProfissional, servicosCompartilhados } from "../../../packages/contracts/src/index.ts";
+import { ErroHttp } from "../src/auth/erro.ts";
+import type { IdentidadeToken, PortasKeycloak, UsuarioAdmin } from "../src/auth/portas.ts";
 import { derivarCbo } from "../src/profissionais/cbo.ts";
+import { tratarCatalogo } from "../src/profissionais/catalogo.ts";
 import { criarPool } from "../src/db/pool.ts";
 import { migrar } from "../src/db/migrate.ts";
 
@@ -80,6 +84,126 @@ test("descarta papel enviado pelo cliente e mantém os serviços compartilhados"
   assert.ok(servicosCompartilhados.includes("postgres"));
 });
 
+test("o realm de desenvolvimento semeia o usuário gestao", () => {
+  const realm = JSON.parse(readFileSync("dev/keycloak/realm/todasaude-realm.json", "utf8")) as {
+    users: { username: string; email: string; realmRoles: string[] }[];
+  };
+  const gestao = realm.users.find((usuario) => usuario.username === "gestao");
+  assert.equal(gestao?.email, "gestao@todasaude.local");
+  assert.deepEqual(gestao?.realmRoles, ["gestao"]);
+});
+
+test("guarda o catálogo para gestao e recusa os outros papéis", async () => {
+  const pool = criarPool(urlDoTeste());
+  const tokens = new Map<string, IdentidadeToken>();
+  const admins = new Map<string, UsuarioAdmin | "falha">();
+  const portas: PortasKeycloak = {
+    async verificarToken(token) {
+      return tokens.get(token) ?? null;
+    },
+    async lerUsuario(sub) {
+      const admin = admins.get(sub);
+      if (!admin || admin === "falha") throw new Error("admin indisponível");
+      return admin;
+    },
+  };
+  await migrar(pool);
+  await pool.query("delete from usuario where keycloak_id like 'teste-guarda-%'");
+  const base = await escutarCatalogo({ pool, portas });
+  try {
+    const semToken = await pedir(base, "/cbos");
+    assert.equal(semToken.status, 401);
+    assert.deepEqual(semToken.corpo, { mensagem: "Sessão inválida." });
+
+    const assinatura = await pedir(base, "/cbos", "assinatura-invalida");
+    assert.equal(assinatura.status, 401);
+    assert.deepEqual(assinatura.corpo, { mensagem: "Sessão inválida." });
+
+    for (const papel of ["medicina", "enfermagem", "odontologia", "apoio", "vigilancia", "gestao_unidade"]) {
+      tokens.set(papel, {
+        sub: `teste-guarda-${papel}`,
+        email: `${papel}@todasaude.local`,
+        name: papel,
+        realmRoles: [papel],
+      });
+      const recusa = await pedir(base, "/cbos", papel);
+      assert.equal(recusa.status, 403, papel);
+      assert.deepEqual(recusa.corpo, { mensagem: "Sem permissão para cadastrar profissional." });
+      const gravado = await pool.query("select id from usuario where keycloak_id = $1", [
+        `teste-guarda-${papel}`,
+      ]);
+      assert.equal(gravado.rowCount, 0, papel);
+    }
+
+    tokens.set("gestao", {
+      sub: "teste-guarda-gestao",
+      email: "Gestao.Teste@todasaude.local",
+      name: "Gestão Teste",
+      realmRoles: ["gestao"],
+    });
+    const lista = await pedir(base, "/cbos", "gestao");
+    assert.equal(lista.status, 200);
+    const codigos = lista.corpo as { codigo: string; descricao: string; papel?: string }[];
+    assert.equal(codigos.length, 83);
+    assert.deepEqual(
+      codigos.map((linha) => linha.codigo),
+      codigos.map((linha) => linha.codigo).slice().sort(),
+    );
+    assert.equal(codigos.some((linha) => linha.papel !== undefined), false);
+
+    const medico = await pedir(base, "/cbos/225130", "gestao");
+    assert.equal(medico.status, 200);
+    assert.equal((medico.corpo as { papel: string }).papel, "medicina");
+    assert.equal((medico.corpo as { conselho: string }).conselho, "CRM");
+    assert.equal((medico.corpo as { descricao: string }).descricao, "MÉDICO DE FAMÍLIA E COMUNIDADE");
+
+    for (const codigo of ["medico", "22513", "000000"]) {
+      const fora = await pedir(base, `/cbos/${codigo}`, "gestao");
+      assert.equal(fora.status, 400, codigo);
+      assert.deepEqual(fora.corpo, { mensagem: "CBO fora do catálogo." });
+    }
+
+    const admin = await pool.query(
+      "select email, nome, tipo, situacao from usuario where keycloak_id = $1",
+      ["teste-guarda-gestao"],
+    );
+    assert.equal(admin.rowCount, 1);
+    assert.equal(admin.rows[0].email, "gestao.teste@todasaude.local");
+    assert.equal(admin.rows[0].tipo, "administrador");
+    assert.equal(admin.rows[0].situacao, "ativo");
+    await pedir(base, "/cbos", "gestao");
+    const deNovo = await pool.query("select count(*)::int as n from usuario where keycloak_id = $1", [
+      "teste-guarda-gestao",
+    ]);
+    assert.equal(Number(deNovo.rows[0].n), 1);
+
+    tokens.set("sem-claim", { sub: "teste-guarda-sem-claim" });
+    admins.set("teste-guarda-sem-claim", {
+      email: "Sem.Claim@todasaude.local",
+      firstName: "Sem",
+      lastName: "Claim",
+      realmRoles: ["gestao"],
+    });
+    const peloAdmin = await pedir(base, "/cbos", "sem-claim");
+    assert.equal(peloAdmin.status, 200);
+    const semClaim = await pool.query("select nome, tipo from usuario where keycloak_id = $1", [
+      "teste-guarda-sem-claim",
+    ]);
+    assert.equal(semClaim.rows[0].nome, "Sem Claim");
+    assert.equal(semClaim.rows[0].tipo, "administrador");
+
+    tokens.set("admin-fora", { sub: "teste-guarda-admin-fora" });
+    admins.set("teste-guarda-admin-fora", "falha");
+    const falha = await pedir(base, "/cbos", "admin-fora");
+    assert.equal(falha.status, 502);
+    assert.deepEqual(falha.corpo, { mensagem: "Não foi possível confirmar o login." });
+  } finally {
+    await pool.query("delete from usuario where keycloak_id like 'teste-guarda-%'");
+    await fechar(base.servidor);
+    await pool.end();
+  }
+});
+
 test("todo código do CSV deriva um papel", () => {
   const linhas = readFileSync("cadastros/cbo-cabergs-tiss-2021.csv", "utf8")
     .split(/\r?\n/)
@@ -91,3 +215,44 @@ test("todo código do CSV deriva um papel", () => {
     assert.notEqual(derivarCbo(codigo), null, codigo);
   }
 });
+
+function escutarCatalogo(deps: { pool: ReturnType<typeof criarPool>; portas: PortasKeycloak }) {
+  const servidor: Server = createServer(async (req, res) => {
+    try {
+      const corpo = await tratarCatalogo(
+        {
+          caminho: (req.url ?? "/").split("?")[0] ?? "/",
+          autorizacao: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        },
+        deps,
+      );
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(corpo));
+    } catch (erro) {
+      const status = erro instanceof ErroHttp ? erro.status : 500;
+      const mensagem = erro instanceof Error ? erro.message : "erro";
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ mensagem }));
+    }
+  });
+  return new Promise<{ url: string; servidor: Server }>((resolve) => {
+    servidor.listen(0, "127.0.0.1", () => {
+      const endereco = servidor.address();
+      if (!endereco || typeof endereco === "string") throw new Error("sem porta");
+      resolve({ url: `http://127.0.0.1:${endereco.port}`, servidor });
+    });
+  });
+}
+
+async function pedir(base: { url: string }, caminho: string, token?: string) {
+  const resposta = await fetch(`${base.url}${caminho}`, {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+  return { status: resposta.status, corpo: (await resposta.json()) as unknown };
+}
+
+function fechar(servidor: Server) {
+  return new Promise<void>((resolve, reject) => {
+    servidor.close((erro) => (erro ? reject(erro) : resolve()));
+  });
+}
