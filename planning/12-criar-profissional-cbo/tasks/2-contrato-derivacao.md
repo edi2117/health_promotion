@@ -1,4 +1,4 @@
-❌ Status: Not Started
+✅ Status: Complete
 
 # Task 2: Contrato e derivação
 
@@ -29,9 +29,9 @@ Out: routes, Keycloak, screens, and the migration files from task 1.
 
 ## Completion Checklist
 
-- [ ] Everything in scope implemented per the spec
-- [ ] Verification command green
-- [ ] Code compiles; no unused imports/variables
+- [x] Everything in scope implemented per the spec
+- [x] Verification command green
+- [x] Code compiles; no unused imports/variables
 
 ## Workflow
 
