@@ -35,10 +35,15 @@ export function senhaTemporaria(): string {
   return senha;
 }
 
+const importarModulo = new Function(
+  "especificador",
+  "return import(especificador)",
+) as (especificador: string) => Promise<{ corpoProfissional: EsquemaCorpo }>;
+
 export function carregarCorpoProfissional(diretorio: string): Promise<EsquemaCorpo> {
   const arquivo = path.resolve(diretorio, "../../../../packages/contracts/src/profissional.ts");
-  return import(pathToFileURL(arquivo).href).then(
-    (modulo: { corpoProfissional: EsquemaCorpo }) => modulo.corpoProfissional,
+  return importarModulo(pathToFileURL(arquivo).href).then(
+    (modulo) => modulo.corpoProfissional,
   );
 }
 

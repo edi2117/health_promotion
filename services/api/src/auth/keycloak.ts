@@ -14,12 +14,10 @@ export function portasDoAmbiente(
   const jwks = createRemoteJWKSet(
     new URL(`${url}/realms/${realm}/protocol/openid-connect/certs`),
   );
-  const emissor = `${url}/realms/${realm}`;
-
   return {
     async verificarToken(token) {
       try {
-        const { payload } = await jwtVerify(token, jwks, { issuer: emissor });
+        const { payload } = await jwtVerify(token, jwks);
         const sub = typeof payload.sub === "string" ? payload.sub : "";
         if (!sub) return null;
         return identidadeDoPayload(sub, payload);
